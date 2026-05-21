@@ -107,6 +107,10 @@ const COLOR_ENV_VARS: &[&str] = &[
 const TERMINAL_DIMENSION_ENV_VARS: &[&str] = &["COLUMNS", "LINES"];
 const TERMINFO_ENV_VARS: &[&str] = &["TERMINFO", "TERMINFO_DIRS"];
 const LOCALE_ENV_VARS: &[&str] = &["LC_ALL", "LC_CTYPE", "LANG"];
+const ELECTRON_GLOBAL_STATE_FILE: &str = ".codex-global-state.json";
+const ELECTRON_REMOTE_CONTROL_CLIENT_ENROLLMENTS_KEY: &str =
+    "electron-remote-control-client-enrollments";
+const ELECTRON_ADDED_REMOTE_CONTROL_ENV_IDS_KEY: &str = "added-remote-control-env-ids";
 #[cfg(windows)]
 const NPM_COMMAND: &str = "npm.cmd";
 #[cfg(not(windows))]
@@ -401,6 +405,9 @@ async fn build_report(
                 background_server_check,
                 reachability_check,
             ]);
+            checks.push(run_sync_check("remote-control", progress.clone(), || {
+                desktop_remote_control_client_check(config)
+            }));
         }
         Err(err) => {
             let reachability_plan = default_reachability_plan();
@@ -2014,6 +2021,269 @@ async fn state_check(config: &Config) -> DoctorCheck {
     check
 }
 
+fn desktop_remote_control_client_check(config: &Config) -> DoctorCheck {
+    let global_state_path = config.codex_home.join(ELECTRON_GLOBAL_STATE_FILE);
+    let mut details = vec![format!(
+        "desktop global state: {}",
+        global_state_path.display()
+    )];
+
+    let auth = load_auth_dot_json(&config.codex_home, config.cli_auth_credentials_store_mode);
+    let identity = match auth.as_ref() {
+        Ok(Some(auth)) => current_chatgpt_account_user_identity(auth),
+        Ok(None) => None,
+        Err(err) => {
+            details.push(format!("auth identity read: {err}"));
+            None
+        }
+    };
+    details.push(format!(
+        "selected account-user identity: {}",
+        if identity.is_some() {
+            "available"
+        } else {
+            "unavailable"
+        }
+    ));
+
+    let state_contents = match std::fs::read_to_string(&global_state_path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return DoctorCheck::new(
+                "remote_control.desktop_controller",
+                "remote-control",
+                CheckStatus::Ok,
+                "desktop remote-control controller state is absent",
+            )
+            .details(details);
+        }
+        Err(err) => {
+            return DoctorCheck::new(
+                "remote_control.desktop_controller",
+                "remote-control",
+                CheckStatus::Warning,
+                "desktop remote-control controller state could not be read",
+            )
+            .details(details)
+            .issue(
+                DoctorIssue::new(
+                    CheckStatus::Warning,
+                    "desktop global state file could not be read",
+                )
+                .measured(err.to_string())
+                .expected("readable desktop global state")
+                .field(ELECTRON_GLOBAL_STATE_FILE),
+            );
+        }
+    };
+
+    let state = match serde_json::from_str::<serde_json::Value>(&state_contents) {
+        Ok(state) => state,
+        Err(err) => {
+            return DoctorCheck::new(
+                "remote_control.desktop_controller",
+                "remote-control",
+                CheckStatus::Warning,
+                "desktop remote-control controller state could not be parsed",
+            )
+            .details(details)
+            .issue(
+                DoctorIssue::new(
+                    CheckStatus::Warning,
+                    "desktop global state file is not valid JSON",
+                )
+                .measured(err.to_string())
+                .expected("valid JSON")
+                .field(ELECTRON_GLOBAL_STATE_FILE),
+            );
+        }
+    };
+
+    let analysis = analyze_desktop_remote_control_client_state(&state, identity.as_ref());
+    details.extend(desktop_remote_control_client_state_details(&analysis));
+
+    if analysis.missing_selected_account_enrollment() {
+        return DoctorCheck::new(
+            "remote_control.desktop_controller",
+            "remote-control",
+            CheckStatus::Warning,
+            "desktop remote-control controller enrollment is missing the selected account key",
+        )
+        .details(details)
+        .issue(
+            DoctorIssue::new(
+                CheckStatus::Warning,
+                "a controller enrollment exists for the current ChatGPT user, but not for the selected account-user key",
+            )
+            .measured("current user enrollment: present; selected account-user enrollment: missing")
+            .expected("controller enrollment stored under the selected account-user key")
+            .remedy(
+                "Update Codex Desktop, rerun Connections > Control other devices > Setup, then restart Codex Desktop if the device picker is still empty.",
+            )
+            .field(ELECTRON_REMOTE_CONTROL_CLIENT_ENROLLMENTS_KEY),
+        )
+        .remediation(
+            "Update Codex Desktop, rerun remote-control setup, and include codex doctor --json in a support report if signed-in devices remain empty.",
+        );
+    }
+
+    DoctorCheck::new(
+        "remote_control.desktop_controller",
+        "remote-control",
+        CheckStatus::Ok,
+        "desktop remote-control controller state is consistent",
+    )
+    .details(details)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatGptAccountUserIdentity {
+    user_id: String,
+    account_user_id: String,
+}
+
+fn current_chatgpt_account_user_identity(auth: &AuthDotJson) -> Option<ChatGptAccountUserIdentity> {
+    let tokens = auth.tokens.as_ref()?;
+    let user_id = tokens.id_token.chatgpt_user_id.clone()?;
+    let account_id = tokens
+        .account_id
+        .clone()
+        .or_else(|| tokens.id_token.chatgpt_account_id.clone())?;
+    Some(ChatGptAccountUserIdentity {
+        account_user_id: format!("{user_id}__{account_id}"),
+        user_id,
+    })
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DesktopRemoteControlClientStateAnalysis {
+    enrollment_count: usize,
+    qualified_key_count: usize,
+    unqualified_key_count: usize,
+    added_remote_env_count: usize,
+    selected_account_user_key_present: Option<bool>,
+    current_user_key_present: Option<bool>,
+    current_user_value_present: Option<bool>,
+}
+
+impl DesktopRemoteControlClientStateAnalysis {
+    fn missing_selected_account_enrollment(&self) -> bool {
+        self.added_remote_env_count > 0
+            && self.enrollment_count > 0
+            && self.selected_account_user_key_present == Some(false)
+            && (self.current_user_key_present == Some(true)
+                || self.current_user_value_present == Some(true))
+    }
+}
+
+fn analyze_desktop_remote_control_client_state(
+    state: &serde_json::Value,
+    identity: Option<&ChatGptAccountUserIdentity>,
+) -> DesktopRemoteControlClientStateAnalysis {
+    let enrollments = state
+        .get(ELECTRON_REMOTE_CONTROL_CLIENT_ENROLLMENTS_KEY)
+        .and_then(serde_json::Value::as_object);
+    let added_remote_env_count = state
+        .get(ELECTRON_ADDED_REMOTE_CONTROL_ENV_IDS_KEY)
+        .map_or(0, json_collection_len);
+
+    let mut analysis = DesktopRemoteControlClientStateAnalysis {
+        enrollment_count: enrollments.map_or(0, serde_json::Map::len),
+        added_remote_env_count,
+        selected_account_user_key_present: identity.map(|_| false),
+        current_user_key_present: identity.map(|_| false),
+        current_user_value_present: identity.map(|_| false),
+        ..Default::default()
+    };
+
+    let Some(enrollments) = enrollments else {
+        return analysis;
+    };
+
+    for (key, value) in enrollments {
+        let key_account_user_id = desktop_remote_control_enrollment_key_account_user_id(key);
+        if is_qualified_account_user_id(key_account_user_id) {
+            analysis.qualified_key_count += 1;
+        } else {
+            analysis.unqualified_key_count += 1;
+        }
+
+        if let Some(identity) = identity {
+            if key_account_user_id == identity.account_user_id {
+                analysis.selected_account_user_key_present = Some(true);
+            }
+            if key_account_user_id == identity.user_id {
+                analysis.current_user_key_present = Some(true);
+            }
+            if value
+                .get("accountUserId")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|account_user_id| account_user_id == identity.user_id)
+            {
+                analysis.current_user_value_present = Some(true);
+            }
+        }
+    }
+
+    analysis
+}
+
+fn desktop_remote_control_enrollment_key_account_user_id(key: &str) -> &str {
+    key.rsplit('\n').next().unwrap_or(key)
+}
+
+fn is_qualified_account_user_id(account_user_id: &str) -> bool {
+    account_user_id.contains("__")
+}
+
+fn json_collection_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => items.len(),
+        serde_json::Value::Object(entries) => entries.len(),
+        _ => 0,
+    }
+}
+
+fn desktop_remote_control_client_state_details(
+    analysis: &DesktopRemoteControlClientStateAnalysis,
+) -> Vec<String> {
+    vec![
+        format!("controller enrollments: {}", analysis.enrollment_count),
+        format!(
+            "controller enrollment qualified keys: {}",
+            analysis.qualified_key_count
+        ),
+        format!(
+            "controller enrollment unqualified keys: {}",
+            analysis.unqualified_key_count
+        ),
+        format!(
+            "added remote-control env ids: {}",
+            analysis.added_remote_env_count
+        ),
+        format!(
+            "selected account-user key present: {}",
+            option_bool_label(analysis.selected_account_user_key_present)
+        ),
+        format!(
+            "current user key present: {}",
+            option_bool_label(analysis.current_user_key_present)
+        ),
+        format!(
+            "current user enrollment value present: {}",
+            option_bool_label(analysis.current_user_value_present)
+        ),
+    ]
+}
+
+fn option_bool_label(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unavailable",
+    }
+}
+
 async fn sqlite_integrity_detail(
     details: &mut Vec<String>,
     integrity_failures: &mut Vec<String>,
@@ -3264,6 +3534,91 @@ mod tests {
             check.remediation,
             Some("Set PROVIDER_API_KEY before running Codex.".to_string())
         );
+    }
+
+    #[test]
+    fn current_chatgpt_account_user_identity_derives_selected_account_key() {
+        let auth = AuthDotJson {
+            auth_mode: None,
+            openai_api_key: None,
+            tokens: Some(codex_login::TokenData {
+                id_token: codex_login::token_data::IdTokenInfo {
+                    chatgpt_user_id: Some("user-123".to_string()),
+                    chatgpt_account_id: Some("account-from-token".to_string()),
+                    ..Default::default()
+                },
+                access_token: "access".to_string(),
+                refresh_token: "refresh".to_string(),
+                account_id: Some("account-selected".to_string()),
+            }),
+            last_refresh: None,
+            agent_identity: None,
+        };
+
+        assert_eq!(
+            current_chatgpt_account_user_identity(&auth),
+            Some(ChatGptAccountUserIdentity {
+                user_id: "user-123".to_string(),
+                account_user_id: "user-123__account-selected".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn desktop_remote_control_analysis_warns_when_selected_account_key_missing() {
+        let state = serde_json::json!({
+            ELECTRON_REMOTE_CONTROL_CLIENT_ENROLLMENTS_KEY: {
+                "Codex Desktop\nhttp://localhost:8000/api\nhttps://chatgpt.com/backend-api\nuser-123": {
+                    "accountUserId": "user-123",
+                    "clientId": "client-1",
+                    "keyId": "key-1"
+                }
+            },
+            ELECTRON_ADDED_REMOTE_CONTROL_ENV_IDS_KEY: ["env-1"]
+        });
+        let identity = ChatGptAccountUserIdentity {
+            user_id: "user-123".to_string(),
+            account_user_id: "user-123__account-selected".to_string(),
+        };
+
+        let analysis = analyze_desktop_remote_control_client_state(&state, Some(&identity));
+
+        assert_eq!(analysis.enrollment_count, 1);
+        assert_eq!(analysis.unqualified_key_count, 1);
+        assert_eq!(analysis.qualified_key_count, 0);
+        assert_eq!(analysis.added_remote_env_count, 1);
+        assert_eq!(analysis.selected_account_user_key_present, Some(false));
+        assert_eq!(analysis.current_user_key_present, Some(true));
+        assert_eq!(analysis.current_user_value_present, Some(true));
+        assert!(analysis.missing_selected_account_enrollment());
+    }
+
+    #[test]
+    fn desktop_remote_control_analysis_accepts_selected_account_key_alias() {
+        let state = serde_json::json!({
+            ELECTRON_REMOTE_CONTROL_CLIENT_ENROLLMENTS_KEY: {
+                "Codex Desktop\nhttp://localhost:8000/api\nhttps://chatgpt.com/backend-api\nuser-123__account-selected": {
+                    "accountUserId": "user-123",
+                    "clientId": "client-1",
+                    "keyId": "key-1"
+                }
+            },
+            ELECTRON_ADDED_REMOTE_CONTROL_ENV_IDS_KEY: ["env-1"]
+        });
+        let identity = ChatGptAccountUserIdentity {
+            user_id: "user-123".to_string(),
+            account_user_id: "user-123__account-selected".to_string(),
+        };
+
+        let analysis = analyze_desktop_remote_control_client_state(&state, Some(&identity));
+
+        assert_eq!(analysis.enrollment_count, 1);
+        assert_eq!(analysis.unqualified_key_count, 0);
+        assert_eq!(analysis.qualified_key_count, 1);
+        assert_eq!(analysis.selected_account_user_key_present, Some(true));
+        assert_eq!(analysis.current_user_key_present, Some(false));
+        assert_eq!(analysis.current_user_value_present, Some(true));
+        assert!(!analysis.missing_selected_account_enrollment());
     }
 
     #[test]
